@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Köstebek</string>
+    <string name="vpn_notification_channel">Köstebek Tünel Servisi</string>
+    <string name="vpn_stop_action">Kapat</string>
+</resources>
