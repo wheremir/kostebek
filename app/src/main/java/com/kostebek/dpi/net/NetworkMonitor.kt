@@ -2,6 +2,7 @@ package com.kostebek.dpi.net
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -9,7 +10,14 @@ import com.kostebek.dpi.model.NetworkType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.util.concurrent.ConcurrentHashMap
+
+data class IpSupport(
+    val hasIpv4: Boolean = true,
+    val hasIpv6: Boolean = false
+)
 
 class NetworkMonitor(context: Context) {
 
@@ -17,6 +25,7 @@ class NetworkMonitor(context: Context) {
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private val trackedNetworks = ConcurrentHashMap<Network, NetworkType>()
+    private val trackedIpSupport = ConcurrentHashMap<Network, IpSupport>()
     private var registered = false
 
     private val _activeNetwork = MutableStateFlow<Network?>(null)
@@ -24,6 +33,9 @@ class NetworkMonitor(context: Context) {
 
     private val _activeNetworkType = MutableStateFlow(NetworkType.UNKNOWN)
     val activeNetworkType: StateFlow<NetworkType> = _activeNetworkType.asStateFlow()
+
+    private val _activeIpSupport = MutableStateFlow(IpSupport())
+    val activeIpSupport: StateFlow<IpSupport> = _activeIpSupport.asStateFlow()
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -36,12 +48,25 @@ class NetworkMonitor(context: Context) {
         ) {
             classifyCapabilities(networkCapabilities)?.let { type ->
                 trackedNetworks[network] = type
-            } ?: trackedNetworks.remove(network)
+                if (!trackedIpSupport.containsKey(network)) {
+                    val lp = runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
+                    trackedIpSupport[network] = detectIpSupport(lp)
+                }
+            } ?: run {
+                trackedNetworks.remove(network)
+                trackedIpSupport.remove(network)
+            }
+            recomputeActive()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            trackedIpSupport[network] = detectIpSupport(linkProperties)
             recomputeActive()
         }
 
         override fun onLost(network: Network) {
             trackedNetworks.remove(network)
+            trackedIpSupport.remove(network)
             recomputeActive()
         }
     }
@@ -72,12 +97,15 @@ class NetworkMonitor(context: Context) {
     @Suppress("DEPRECATION")
     fun snapshotCurrentNetworks() {
         trackedNetworks.clear()
+        trackedIpSupport.clear()
         runCatching {
             connectivityManager.allNetworks.forEach { net ->
                 val caps = connectivityManager.getNetworkCapabilities(net)
                 if (caps != null) {
                     classifyCapabilities(caps)?.let { type ->
                         trackedNetworks[net] = type
+                        val lp = connectivityManager.getLinkProperties(net)
+                        trackedIpSupport[net] = detectIpSupport(lp)
                     }
                 }
             }
@@ -90,10 +118,37 @@ class NetworkMonitor(context: Context) {
         val type = if (caps != null) classifyCapabilities(caps) else null
         if (type != null) {
             trackedNetworks[network] = type
+            val lp = runCatching { connectivityManager.getLinkProperties(network) }.getOrNull()
+            trackedIpSupport[network] = detectIpSupport(lp)
         } else {
             trackedNetworks.remove(network)
+            trackedIpSupport.remove(network)
         }
         recomputeActive()
+    }
+
+    private fun detectIpSupport(lp: LinkProperties?): IpSupport {
+        if (lp == null) {
+            return IpSupport(hasIpv4 = true, hasIpv6 = false)
+        }
+        val hasIpv4 = lp.linkAddresses.any { linkAddr ->
+            val addr = linkAddr.address
+            addr is Inet4Address && !addr.isLoopbackAddress
+        }
+        val hasGlobalV6Addr = lp.linkAddresses.any { linkAddr ->
+            val addr = linkAddr.address
+            addr is Inet6Address &&
+                !addr.isLinkLocalAddress &&
+                !addr.isLoopbackAddress &&
+                !addr.isMulticastAddress
+        }
+        val hasDefaultV6Route = lp.routes.any { route ->
+            route.isDefaultRoute && route.destination.address is Inet6Address
+        }
+        return IpSupport(
+            hasIpv4 = hasIpv4,
+            hasIpv6 = hasGlobalV6Addr && hasDefaultV6Route
+        )
     }
 
     private fun classifyCapabilities(caps: NetworkCapabilities): NetworkType? {
@@ -118,5 +173,6 @@ class NetworkMonitor(context: Context) {
         }
         _activeNetwork.value = best?.key
         _activeNetworkType.value = best?.value ?: NetworkType.UNKNOWN
+        _activeIpSupport.value = best?.key?.let { trackedIpSupport[it] } ?: IpSupport()
     }
 }

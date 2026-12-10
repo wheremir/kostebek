@@ -56,12 +56,14 @@ pub async fn run_fast_auto_tune(
 ) -> AutoTuneResult {
     let primary_domain = "discord.com";
     let secondary_domain = "gateway.discord.gg";
+    let control_domain = "www.google.com";
     let stats = Arc::new(EngineStats::default());
     let resolver = Arc::new(DnsResolver::new(cb.clone(), stats));
 
-    let (ip1, ip2) = tokio::join!(
+    let (ip1, ip2, ip_ctrl) = tokio::join!(
         resolver.resolve_a_record(primary_domain, &cfg),
         resolver.resolve_a_record(secondary_domain, &cfg),
+        resolver.resolve_a_record(control_domain, &cfg),
     );
 
     let mut resolved: Vec<(String, IpAddr)> = Vec::with_capacity(2);
@@ -91,31 +93,38 @@ pub async fn run_fast_auto_tune(
     );
 
     if r_tls.1 == total {
-        return AutoTuneResult {
-            strategy: r_tls.0,
-            latency_ms: r_tls.2,
-            passed: r_tls.1,
+        return finalize_auto_tune(
+            r_tls.0,
+            r_tls.1,
             total,
+            r_tls.2,
             probed_domain,
-        };
+            ip_ctrl,
+            &cfg,
+            cb.as_ref(),
+        )
+        .await;
     }
     if r_multi.1 == total {
-        return AutoTuneResult {
-            strategy: r_multi.0,
-            latency_ms: r_multi.2,
-            passed: r_multi.1,
+        return finalize_auto_tune(
+            r_multi.0,
+            r_multi.1,
             total,
+            r_multi.2,
             probed_domain,
-        };
+            ip_ctrl,
+            &cfg,
+            cb.as_ref(),
+        )
+        .await;
     }
 
-    let (r_oob, r_dis, r_dis_only) = tokio::join!(
-        evaluate_strategy_parallel(&resolved, StrategyMode::OobTlsRecSplit, &cfg, cb.as_ref(), 2600),
+    let (r_dis, r_dis_only) = tokio::join!(
         evaluate_strategy_parallel(&resolved, StrategyMode::DisorderTlsRecSplit, &cfg, cb.as_ref(), 2600),
         evaluate_strategy_parallel(&resolved, StrategyMode::DisorderOnly, &cfg, cb.as_ref(), 2600),
     );
 
-    let candidates = [r_tls, r_multi, r_oob, r_dis, r_dis_only];
+    let candidates = [r_tls, r_multi, r_dis, r_dis_only];
     let best = candidates
         .into_iter()
         .enumerate()
@@ -129,13 +138,19 @@ pub async fn run_fast_auto_tune(
         .map(|(_, entry)| entry);
 
     match best {
-        Some((strategy, passed, latency_ms)) => AutoTuneResult {
-            strategy,
-            latency_ms,
-            passed,
-            total,
-            probed_domain,
-        },
+        Some((strategy, passed, latency_ms)) => {
+            finalize_auto_tune(
+                strategy,
+                passed,
+                total,
+                latency_ms,
+                probed_domain,
+                ip_ctrl,
+                &cfg,
+                cb.as_ref(),
+            )
+            .await
+        }
         None => AutoTuneResult {
             strategy: StrategyMode::SmartAuto,
             latency_ms: 0,
@@ -143,6 +158,39 @@ pub async fn run_fast_auto_tune(
             total,
             probed_domain,
         },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_auto_tune(
+    strategy: StrategyMode,
+    passed: usize,
+    total: usize,
+    latency_ms: u64,
+    probed_domain: String,
+    ip_ctrl: Option<IpAddr>,
+    cfg: &DpiConfig,
+    cb: &dyn PlatformCallback,
+) -> AutoTuneResult {
+    let final_strategy = if let Some(ctrl_ip) = ip_ctrl {
+        if probe_domain(ctrl_ip, "www.google.com", strategy, cfg, cb, 1800)
+            .await
+            .is_ok()
+        {
+            strategy
+        } else {
+            StrategyMode::SmartAuto
+        }
+    } else {
+        strategy
+    };
+
+    AutoTuneResult {
+        strategy: final_strategy,
+        latency_ms,
+        passed,
+        total,
+        probed_domain,
     }
 }
 

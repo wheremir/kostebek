@@ -77,10 +77,10 @@ impl StrategyCache {
 pub fn escalation_chain(initial: StrategyMode, auto_escalate: bool) -> Vec<StrategyMode> {
     let default_order = [
         StrategyMode::TlsRecSplit,
-        StrategyMode::MultiTlsRecSplit,
-        StrategyMode::OobTlsRecSplit,
         StrategyMode::DisorderTlsRecSplit,
+        StrategyMode::MultiTlsRecSplit,
         StrategyMode::DisorderOnly,
+        StrategyMode::Direct,
     ];
 
     if initial == StrategyMode::SmartAuto {

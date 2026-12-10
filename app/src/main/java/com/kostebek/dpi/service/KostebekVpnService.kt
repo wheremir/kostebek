@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
@@ -58,6 +60,7 @@ class KostebekVpnService : VpnService() {
     private var recalibrateJob: Job? = null
     private var networkObserverJob: Job? = null
     private var settingsObserverJob: Job? = null
+    private var lastObservedNet: Network? = null
     private var lastObservedNetType: NetworkType = NetworkType.UNKNOWN
 
     override fun onCreate() {
@@ -115,11 +118,23 @@ class KostebekVpnService : VpnService() {
     private fun currentStrings(): AppStrings =
         resolveAppStrings(settingsRepo.settings.value.language)
 
+    private fun effectiveConfig(netType: NetworkType): DpiConfig {
+        val base = settingsRepo.settings.value.configFor(netType)
+        val ip = networkMonitor.activeIpSupport.value
+        val effectiveForceIpv4 = when {
+            !ip.hasIpv6 && ip.hasIpv4 -> true
+            !ip.hasIpv4 && ip.hasIpv6 -> false
+            else -> base.forceIpv4Dns
+        }
+        return base.copy(forceIpv4Dns = effectiveForceIpv4)
+    }
+
     private fun startVpnInternal(forceTune: Boolean) {
         startupJob?.cancel()
         _lastError.value = null
         networkMonitor.snapshotCurrentNetworks()
         val netType = networkMonitor.activeNetworkType.value
+        lastObservedNet = networkMonitor.activeNetwork.value
         lastObservedNetType = netType
         _currentNetworkType.value = netType
 
@@ -140,7 +155,7 @@ class KostebekVpnService : VpnService() {
 
         startupJob = serviceScope.launch {
             if (needsTune && netType != NetworkType.UNKNOWN) {
-                val baseCfg = settingsRepo.settings.value.configFor(netType)
+                val baseCfg = effectiveConfig(netType)
                 val tuneResult = runAutoTuneBlocking(baseCfg, protectWithVpn = false)
                 if (!isActive) return@launch
                 if (tuneResult != null && tuneResult.passed > 0) {
@@ -158,7 +173,7 @@ class KostebekVpnService : VpnService() {
             _statusDetail.value = curStrings.statusTunnelConnecting
 
             val currentSettings = settingsRepo.settings.value
-            val activeCfg = currentSettings.configFor(netType)
+            val activeCfg = effectiveConfig(netType)
 
             val builder = Builder()
                 .setSession(getString(R.string.app_name))
@@ -242,7 +257,7 @@ class KostebekVpnService : VpnService() {
             _statusDetail.value = s.statusRecalibrating
             updateNotification(s.notifRecalibratingTitle(netLabel), s.notifPleaseWait, s.notifStopAction)
 
-            val baseCfg = settingsRepo.settings.value.configFor(netType)
+            val baseCfg = effectiveConfig(netType)
             val tuneResult = runAutoTuneBlocking(baseCfg, protectWithVpn = true)
             if (tuneResult != null && tuneResult.passed > 0) {
                 settingsRepo.recordCalibration(
@@ -251,7 +266,7 @@ class KostebekVpnService : VpnService() {
                     latencyMs = tuneResult.latencyMs
                 )
             }
-            val updatedCfg = settingsRepo.settings.value.configFor(netType)
+            val updatedCfg = effectiveConfig(netType)
             NativeBridge.nativeUpdateConfig(
                 SettingsRepository.json.encodeToString(updatedCfg),
                 netType.code
@@ -304,19 +319,25 @@ class KostebekVpnService : VpnService() {
     private fun startObservers() {
         networkObserverJob?.cancel()
         networkObserverJob = serviceScope.launch {
-            networkMonitor.activeNetwork.collectLatest { net ->
+            combine(networkMonitor.activeNetwork, networkMonitor.activeIpSupport) { net, _ ->
+                net
+            }.collectLatest { net ->
                 if (_state.value != VpnState.CONNECTED) return@collectLatest
                 val nextType = networkMonitor.activeNetworkType.value
                 setUnderlyingNetworks(net?.let { arrayOf(it) })
-                if (nextType != lastObservedNetType || net != null) {
-                    val networkSwitched = nextType != lastObservedNetType
+
+                val networkSwitched = nextType != lastObservedNetType || net != lastObservedNet
+                val currentSettings = settingsRepo.settings.value
+                val s = resolveAppStrings(currentSettings.language)
+                val cfg = effectiveConfig(nextType)
+
+                if (networkSwitched) {
+                    val typeChanged = nextType != lastObservedNetType
+                    lastObservedNet = net
                     lastObservedNetType = nextType
                     _currentNetworkType.value = nextType
                     dohClient.resetConnections()
 
-                    val currentSettings = settingsRepo.settings.value
-                    val s = resolveAppStrings(currentSettings.language)
-                    val cfg = currentSettings.configFor(nextType)
                     NativeBridge.nativeOnNetworkChanged(
                         SettingsRepository.json.encodeToString(cfg),
                         nextType.code
@@ -327,7 +348,7 @@ class KostebekVpnService : VpnService() {
                         s.notifStopAction
                     )
 
-                    if (networkSwitched &&
+                    if (typeChanged &&
                         nextType != NetworkType.UNKNOWN &&
                         currentSettings.autoTuneOnConnect &&
                         !currentSettings.isCalibratedFor(nextType)
@@ -339,7 +360,7 @@ class KostebekVpnService : VpnService() {
                                 strategy = tuneResult.strategy,
                                 latencyMs = tuneResult.latencyMs
                             )
-                            val tunedCfg = settingsRepo.settings.value.configFor(nextType)
+                            val tunedCfg = effectiveConfig(nextType)
                             NativeBridge.nativeUpdateConfig(
                                 SettingsRepository.json.encodeToString(tunedCfg),
                                 nextType.code
@@ -352,6 +373,11 @@ class KostebekVpnService : VpnService() {
                             )
                         }
                     }
+                } else {
+                    NativeBridge.nativeUpdateConfig(
+                        SettingsRepository.json.encodeToString(cfg),
+                        nextType.code
+                    )
                 }
             }
         }
@@ -361,7 +387,7 @@ class KostebekVpnService : VpnService() {
             settingsRepo.settings.collectLatest { appSettings ->
                 if (_state.value != VpnState.CONNECTED) return@collectLatest
                 val netType = networkMonitor.activeNetworkType.value
-                val cfg = appSettings.configFor(netType)
+                val cfg = effectiveConfig(netType)
                 val s = resolveAppStrings(appSettings.language)
                 NativeBridge.nativeUpdateConfig(
                     SettingsRepository.json.encodeToString(cfg),

@@ -11,7 +11,7 @@ use netstack_smoltcp::{StackBuilder, TcpListener, TcpStream as TunTcpStream};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::sync::{watch, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::bypass::{
@@ -76,6 +76,7 @@ impl VpnEngine {
         });
 
         let mut handles = Vec::new();
+        let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(128);
 
         #[cfg(unix)]
         {
@@ -139,52 +140,68 @@ impl VpnEngine {
             let tun_write_fd = tun_async;
             let mut sd_write = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
+                let mut icmp_open = true;
                 loop {
-                    tokio::select! {
+                    let pkt = tokio::select! {
                         _ = sd_write.changed() => {
                             if *sd_write.borrow() {
                                 break;
                             }
+                            continue;
                         }
                         next_pkt = stack_stream.next() => {
-                            let pkt = match next_pkt {
+                            match next_pkt {
                                 Some(Ok(p)) => p,
                                 _ => break,
-                            };
-                            let mut written = 0usize;
-                            while written < pkt.len() {
-                                let mut guard = tokio::select! {
-                                    _ = sd_write.changed() => break,
-                                    res = tun_write_fd.writable() => match res {
-                                        Ok(g) => g,
-                                        Err(_) => return,
-                                    }
-                                };
-                                match guard.try_io(|inner| {
-                                    let n = unsafe {
-                                        libc::write(
-                                            inner.get_ref().as_raw_fd(),
-                                            pkt[written..].as_ptr().cast(),
-                                            pkt.len() - written,
-                                        )
-                                    };
-                                    if n < 0 {
-                                        Err(io::Error::last_os_error())
-                                    } else {
-                                        Ok(n as usize)
-                                    }
-                                }) {
-                                    Ok(Ok(n)) => {
-                                        written += n;
-                                        if n == 0 {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                                    Ok(Err(_)) => break,
-                                    Err(_) => continue,
+                            }
+                        }
+                        icmp_pkt = icmp_rx.recv(), if icmp_open => {
+                            match icmp_pkt {
+                                Some(p) => p,
+                                None => {
+                                    icmp_open = false;
+                                    continue;
                                 }
                             }
+                        }
+                    };
+                    let mut written = 0usize;
+                    while written < pkt.len() {
+                        let mut guard = tokio::select! {
+                            _ = sd_write.changed() => {
+                                if *sd_write.borrow() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            res = tun_write_fd.writable() => match res {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            }
+                        };
+                        match guard.try_io(|inner| {
+                            let n = unsafe {
+                                libc::write(
+                                    inner.get_ref().as_raw_fd(),
+                                    pkt[written..].as_ptr().cast(),
+                                    pkt.len() - written,
+                                )
+                            };
+                            if n < 0 {
+                                Err(io::Error::last_os_error())
+                            } else {
+                                Ok(n as usize)
+                            }
+                        }) {
+                            Ok(Ok(n)) => {
+                                written += n;
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                            Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Ok(Err(_)) => break,
+                            Err(_) => continue,
                         }
                     }
                 }
@@ -193,7 +210,7 @@ impl VpnEngine {
 
         #[cfg(not(unix))]
         {
-            let _ = (tun_fd, stack);
+            let _ = (tun_fd, stack, &mut icmp_rx);
         }
 
         if let Some(runner) = runner_opt {
@@ -234,6 +251,7 @@ impl VpnEngine {
             let dns_clone = dns_resolver.clone();
             let cb_clone = cb;
             let reset_clone = udp_reset_notify;
+            let icmp_clone = icmp_tx;
             handles.push(tokio::spawn(async move {
                 let (udp_read, udp_write) = udp_socket.split();
                 run_udp_loop(
@@ -244,6 +262,7 @@ impl VpnEngine {
                     dns_clone,
                     cb_clone,
                     reset_clone,
+                    icmp_clone,
                     &mut sd_udp,
                 )
                 .await;
@@ -364,13 +383,13 @@ async fn handle_tcp_connection(
         return;
     }
 
-    let initial_payload = match read_initial_payload(&mut local).await {
-        Some(p) if !p.is_empty() => p,
+    let (initial_payload, is_complete_tls) = match read_initial_payload(&mut local).await {
+        Some((p, c)) if !p.is_empty() => (p, c),
         _ => return,
     };
 
     let (is_dpi_candidate, domain_label) = classify_payload(&initial_payload, remote_addr);
-    if !is_dpi_candidate {
+    if !is_dpi_candidate || (is_tls_client_hello(&initial_payload) && !is_complete_tls) {
         if let Ok(mut remote) = connect_protected_tcp(remote_addr, cb.as_ref(), 3000).await {
             if remote.write_all(&initial_payload).await.is_ok() {
                 let _ = remote.flush().await;
@@ -380,11 +399,10 @@ async fn handle_tcp_connection(
         return;
     }
 
+    let expect_tls = is_tls_client_hello(&initial_payload);
     let cache_key = domain_label.clone();
     let mut chain = escalation_chain(cfg.strategy, cfg.auto_escalate);
-    if (cfg.strategy == StrategyMode::SmartAuto || cfg.auto_escalate)
-        && strategy_cache.get(&cache_key).is_some()
-    {
+    if cfg.strategy == StrategyMode::SmartAuto || cfg.auto_escalate {
         if let Some(cached) = strategy_cache.get(&cache_key) {
             chain.retain(|&m| m != cached);
             chain.insert(0, cached);
@@ -418,6 +436,10 @@ async fn handle_tcp_connection(
 
         match read_res {
             Ok(Ok(n)) if n > 0 => {
+                let valid_resp = !expect_tls || (first_resp[0] == 0x16 && (n < 2 || first_resp[1] == 0x03));
+                if !valid_resp && idx + 1 < chain.len() {
+                    continue;
+                }
                 if idx > 0 {
                     stats.auto_escalations.fetch_add(1, Ordering::Relaxed);
                 }
@@ -524,7 +546,7 @@ async fn handle_tcp_dns(
     }
 }
 
-async fn read_initial_payload(local: &mut TunTcpStream) -> Option<Vec<u8>> {
+async fn read_initial_payload(local: &mut TunTcpStream) -> Option<(Vec<u8>, bool)> {
     let mut buf = vec![0u8; MAX_INITIAL_TLS_BYTES];
     let first_n = tokio::time::timeout(Duration::from_secs(5), local.read(&mut buf))
         .await
@@ -535,12 +557,11 @@ async fn read_initial_payload(local: &mut TunTcpStream) -> Option<Vec<u8>> {
     }
 
     let mut total = first_n;
-    if let Some(expected_total) = expected_tls_record_total_len(&buf[..total]) {
-        let target = expected_total.min(MAX_INITIAL_TLS_BYTES);
-        while total < target {
+    if buf[0] == 0x16 {
+        while total < 5 {
             match tokio::time::timeout(
-                Duration::from_millis(120),
-                local.read(&mut buf[total..target]),
+                Duration::from_millis(500),
+                local.read(&mut buf[total..5]),
             )
             .await
             {
@@ -550,8 +571,25 @@ async fn read_initial_payload(local: &mut TunTcpStream) -> Option<Vec<u8>> {
         }
     }
 
+    let mut is_complete = true;
+    if let Some(expected_total) = expected_tls_record_total_len(&buf[..total]) {
+        let target = expected_total.min(MAX_INITIAL_TLS_BYTES);
+        while total < target {
+            match tokio::time::timeout(
+                Duration::from_millis(600),
+                local.read(&mut buf[total..target]),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => total += n,
+            }
+        }
+        is_complete = total >= expected_total;
+    }
+
     buf.truncate(total);
-    Some(buf)
+    Some((buf, is_complete))
 }
 
 fn classify_payload(payload: &[u8], remote_addr: SocketAddr) -> (bool, String) {
@@ -571,12 +609,27 @@ fn classify_payload(payload: &[u8], remote_addr: SocketAddr) -> (bool, String) {
 }
 
 fn is_hard_connect_error(e: &io::Error) -> bool {
-    matches!(
+    if matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::AddrNotAvailable
-    )
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 async fn relay_bidirectional(
@@ -610,6 +663,7 @@ async fn run_udp_loop(
     dns_resolver: Arc<DnsResolver>,
     cb: Arc<dyn PlatformCallback>,
     reset_notify: Arc<Notify>,
+    icmp_tx: mpsc::Sender<Vec<u8>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let write_half = Arc::new(Mutex::new(udp_write));
@@ -665,6 +719,9 @@ async fn run_udp_loop(
 
                 if remote_dst.port() == 443 && cfg.block_quic {
                     stats.quic_blocked.fetch_add(1, Ordering::Relaxed);
+                    if let Some(icmp_pkt) = build_icmp_port_unreachable(local_src, remote_dst, &data) {
+                        let _ = icmp_tx.try_send(icmp_pkt);
+                    }
                     continue;
                 }
 
@@ -807,5 +864,107 @@ async fn send_udp_fake_burst(
     #[cfg(not(unix))]
     {
         let _ = (sock, remote_dst, is_v6, ttl);
+    }
+}
+
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += (rem as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn build_icmp_port_unreachable(
+    local_src: SocketAddr,
+    remote_dst: SocketAddr,
+    udp_payload: &[u8],
+) -> Option<Vec<u8>> {
+    match (local_src, remote_dst) {
+        (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) => {
+            let quoted_payload = &udp_payload[..udp_payload.len().min(8)];
+            let orig_udp_len = (8usize.saturating_add(udp_payload.len())).min(u16::MAX as usize) as u16;
+            let orig_ip_len = (20usize.saturating_add(orig_udp_len as usize)).min(u16::MAX as usize) as u16;
+
+            let mut quoted_ip = [0u8; 20];
+            quoted_ip[0] = 0x45;
+            quoted_ip[2..4].copy_from_slice(&orig_ip_len.to_be_bytes());
+            quoted_ip[4..6].copy_from_slice(&[0x00, 0x01]);
+            quoted_ip[8] = 64;
+            quoted_ip[9] = 17;
+            quoted_ip[12..16].copy_from_slice(&src_v4.ip().octets());
+            quoted_ip[16..20].copy_from_slice(&dst_v4.ip().octets());
+            let qip_csum = internet_checksum(&quoted_ip);
+            quoted_ip[10..12].copy_from_slice(&qip_csum.to_be_bytes());
+
+            let icmp_len = 8 + 20 + 8 + quoted_payload.len();
+            let total_len = (20 + icmp_len) as u16;
+
+            let mut pkt = Vec::with_capacity(total_len as usize);
+            pkt.extend_from_slice(&[0x45, 0x00]);
+            pkt.extend_from_slice(&total_len.to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x02, 0x00, 0x00, 64, 1, 0, 0]);
+            pkt.extend_from_slice(&dst_v4.ip().octets());
+            pkt.extend_from_slice(&src_v4.ip().octets());
+            let ip_csum = internet_checksum(&pkt[..20]);
+            pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+            let icmp_start = pkt.len();
+            pkt.extend_from_slice(&[3, 3, 0, 0, 0, 0, 0, 0]);
+            pkt.extend_from_slice(&quoted_ip);
+            pkt.extend_from_slice(&src_v4.port().to_be_bytes());
+            pkt.extend_from_slice(&dst_v4.port().to_be_bytes());
+            pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+            pkt.extend_from_slice(&[0, 0]);
+            pkt.extend_from_slice(quoted_payload);
+            let icmp_csum = internet_checksum(&pkt[icmp_start..]);
+            pkt[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_csum.to_be_bytes());
+
+            Some(pkt)
+        }
+        (SocketAddr::V6(src_v6), SocketAddr::V6(dst_v6)) => {
+            let quoted_payload = &udp_payload[..udp_payload.len().min(64)];
+            let orig_udp_len = (8usize.saturating_add(udp_payload.len())).min(u16::MAX as usize) as u16;
+            let icmp6_len = 8 + 40 + 8 + quoted_payload.len();
+
+            let mut pkt = Vec::with_capacity(40 + icmp6_len);
+            pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+            pkt.extend_from_slice(&(icmp6_len as u16).to_be_bytes());
+            pkt.extend_from_slice(&[58, 64]);
+            pkt.extend_from_slice(&dst_v6.ip().octets());
+            pkt.extend_from_slice(&src_v6.ip().octets());
+
+            let icmp_start = pkt.len();
+            pkt.extend_from_slice(&[1, 4, 0, 0, 0, 0, 0, 0]);
+            pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+            pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+            pkt.extend_from_slice(&[17, 64]);
+            pkt.extend_from_slice(&src_v6.ip().octets());
+            pkt.extend_from_slice(&dst_v6.ip().octets());
+            pkt.extend_from_slice(&src_v6.port().to_be_bytes());
+            pkt.extend_from_slice(&dst_v6.port().to_be_bytes());
+            pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+            pkt.extend_from_slice(&[0, 0]);
+            pkt.extend_from_slice(quoted_payload);
+
+            let mut pseudo = Vec::with_capacity(40 + icmp6_len);
+            pseudo.extend_from_slice(&dst_v6.ip().octets());
+            pseudo.extend_from_slice(&src_v6.ip().octets());
+            pseudo.extend_from_slice(&(icmp6_len as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, 58]);
+            pseudo.extend_from_slice(&pkt[icmp_start..]);
+            let icmp6_csum = internet_checksum(&pseudo);
+            pkt[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp6_csum.to_be_bytes());
+
+            Some(pkt)
+        }
+        _ => None,
     }
 }

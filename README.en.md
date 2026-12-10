@@ -95,7 +95,7 @@ bash scripts/build-native.sh
 ./gradlew testDebugUnitTest assembleRelease
 ```
 
-For signed release builds, provide `keystore.properties` in the repository root or set `KOSTEBEK_KEYSTORE_PATH`, `KOSTEBEK_STORE_PASSWORD`, `KOSTEBEK_KEY_ALIAS`, and `KOSTEBEK_KEY_PASSWORD`. Output APK is written to `app/build/outputs/apk/release/Kostebek-v1.0.0.apk`.
+For signed release builds, provide `keystore.properties` in the repository root or set `KOSTEBEK_KEYSTORE_PATH`, `KOSTEBEK_STORE_PASSWORD`, `KOSTEBEK_KEY_ALIAS`, and `KOSTEBEK_KEY_PASSWORD`. Output APK is written to `app/build/outputs/apk/release/Kostebek-v1.0.1.apk`.
 
 ---
 

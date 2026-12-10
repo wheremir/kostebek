@@ -18,13 +18,14 @@ mod tests {
         build_dns_query, build_empty_noerror_response, extract_first_ip, extract_min_ttl,
         parse_dns_query, rewrite_tx_id, DnsCache,
     };
+    use crate::engine::{build_icmp_port_unreachable, internet_checksum};
     use crate::http::{extract_http_host, is_http_request, mangle_http_request};
     use crate::tester::AutoTuneResult;
     use crate::tls::{
         build_probe_client_hello, compute_split_offset, is_server_hello, is_tls_client_hello,
         parse_client_hello, split_tls_record, split_tls_record_multi,
     };
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     #[test]
     fn tls_parse_and_two_part_split_preserves_handshake_payload() {
@@ -148,10 +149,10 @@ mod tests {
     fn escalation_chain_and_auto_tune_json_roundtrip() {
         let smart = escalation_chain(StrategyMode::SmartAuto, true);
         assert_eq!(smart[0], StrategyMode::TlsRecSplit);
-        assert_eq!(smart[1], StrategyMode::MultiTlsRecSplit);
-        assert_eq!(smart[2], StrategyMode::OobTlsRecSplit);
-        assert_eq!(smart[3], StrategyMode::DisorderTlsRecSplit);
-        assert_eq!(smart[4], StrategyMode::DisorderOnly);
+        assert_eq!(smart[1], StrategyMode::DisorderTlsRecSplit);
+        assert_eq!(smart[2], StrategyMode::MultiTlsRecSplit);
+        assert_eq!(smart[3], StrategyMode::DisorderOnly);
+        assert_eq!(smart[4], StrategyMode::Direct);
 
         let fixed = escalation_chain(StrategyMode::DisorderTlsRecSplit, false);
         assert_eq!(fixed, vec![StrategyMode::DisorderTlsRecSplit]);
@@ -174,5 +175,40 @@ mod tests {
         assert!(tune_json.contains("\"strategy\":\"DisorderTlsRecSplit\""));
         assert!(tune_json.contains("\"latencyMs\":42"));
         assert!(tune_json.contains("\"probedDomain\":\"discord.com\""));
+    }
+
+    #[test]
+    fn icmp_port_unreachable_builds_valid_v4_and_v6_packets() {
+        let src_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)), 51234);
+        let dst_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(142, 250, 187, 132)), 443);
+        let pkt_v4 = build_icmp_port_unreachable(src_v4, dst_v4, &[1, 2, 3, 4]).expect("icmpv4");
+        assert_eq!(pkt_v4[0] >> 4, 4);
+        assert_eq!(pkt_v4[9], 1);
+        assert_eq!(pkt_v4[20], 3);
+        assert_eq!(pkt_v4[21], 3);
+        assert_eq!(internet_checksum(&pkt_v4[..20]), 0);
+        assert_eq!(internet_checksum(&pkt_v4[20..]), 0);
+
+        let src_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x10, 8, 0, 0, 0, 0, 2)),
+            51234,
+        );
+        let dst_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2a00, 0x1450, 0x4001, 0x800, 0, 0, 0, 0x2004)),
+            443,
+        );
+        let pkt_v6 = build_icmp_port_unreachable(src_v6, dst_v6, &[9, 8, 7, 6]).expect("icmpv6");
+        assert_eq!(pkt_v6[0] >> 4, 6);
+        assert_eq!(pkt_v6[6], 58);
+        assert_eq!(pkt_v6[40], 1);
+        assert_eq!(pkt_v6[41], 4);
+        let icmp6_len = pkt_v6.len() - 40;
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt_v6[8..24]);
+        pseudo.extend_from_slice(&pkt_v6[24..40]);
+        pseudo.extend_from_slice(&(icmp6_len as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        pseudo.extend_from_slice(&pkt_v6[40..]);
+        assert_eq!(internet_checksum(&pseudo), 0);
     }
 }

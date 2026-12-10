@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -281,6 +282,7 @@ pub struct DnsResolver {
     cache: DnsCache,
     cb: Arc<dyn PlatformCallback>,
     stats: Arc<EngineStats>,
+    preferred_idx: AtomicUsize,
 }
 
 impl DnsResolver {
@@ -289,23 +291,25 @@ impl DnsResolver {
             cache: DnsCache::new(),
             cb,
             stats,
+            preferred_idx: AtomicUsize::new(0),
         }
     }
 
     pub fn clear_cache(&self) {
         self.cache.clear();
+        self.preferred_idx.store(0, Ordering::Relaxed);
     }
 
     pub async fn resolve(&self, query: &[u8], cfg: &DpiConfig) -> Option<Vec<u8>> {
         let q = parse_dns_query(query)?;
-        self.stats.dns_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
 
         if cfg.force_ipv4_dns && q.qtype == 28 {
             return build_empty_noerror_response(query);
         }
 
         if let Some(mut cached) = self.cache.get(&q.qname, q.qtype) {
-            self.stats.dns_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats.dns_cache_hits.fetch_add(1, Ordering::Relaxed);
             rewrite_tx_id(&mut cached, q.tx_id);
             return Some(cached);
         }
@@ -321,7 +325,11 @@ impl DnsResolver {
             }
         }
 
-        for url in providers {
+        let count = providers.len();
+        let start_idx = self.preferred_idx.load(Ordering::Relaxed) % count;
+        for offset in 0..count {
+            let idx = (start_idx + offset) % count;
+            let url = providers[idx].clone();
             let cb = self.cb.clone();
             let req = normalized_query.clone();
             let res = tokio::task::spawn_blocking(move || cb.resolve_doh(&req, &url))
@@ -330,6 +338,7 @@ impl DnsResolver {
                 .flatten();
             if let Some(mut resp) = res {
                 if resp.len() >= 12 {
+                    self.preferred_idx.store(idx, Ordering::Relaxed);
                     let ttl = extract_min_ttl(&resp);
                     self.cache.insert(q.qname.clone(), q.qtype, resp.clone(), ttl);
                     rewrite_tx_id(&mut resp, q.tx_id);

@@ -13,10 +13,10 @@ import javax.net.SocketFactory
 class DohClient(private val networkProvider: () -> Network?) {
 
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(2, TimeUnit.SECONDS)
+        .writeTimeout(2, TimeUnit.SECONDS)
+        .callTimeout(2500, TimeUnit.MILLISECONDS)
         .socketFactory(PhysicalNetworkSocketFactory(networkProvider))
         .build()
 

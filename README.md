@@ -95,7 +95,7 @@ bash scripts/build-native.sh
 ./gradlew testDebugUnitTest assembleRelease
 ```
 
-İmzalı release APK için kök dizinde `keystore.properties` dosyası veya `KOSTEBEK_KEYSTORE_PATH`, `KOSTEBEK_STORE_PASSWORD`, `KOSTEBEK_KEY_ALIAS`, `KOSTEBEK_KEY_PASSWORD` ortam değişkenleri tanımlanabilir. Derlenen APK dosyası `app/build/outputs/apk/release/Kostebek-v1.0.0.apk` yolunda oluşturulur.
+İmzalı release APK için kök dizinde `keystore.properties` dosyası veya `KOSTEBEK_KEYSTORE_PATH`, `KOSTEBEK_STORE_PASSWORD`, `KOSTEBEK_KEY_ALIAS`, `KOSTEBEK_KEY_PASSWORD` ortam değişkenleri tanımlanabilir. Derlenen APK dosyası `app/build/outputs/apk/release/Kostebek-v1.0.1.apk` yolunda oluşturulur.
 
 ---
 
